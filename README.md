@@ -1,4 +1,4 @@
-# 🐱 Cat Bot Auto-Catcher & CATaLOG Dashboard
+# 😼 Cat Bot Auto-Catcher & CATaLOG Dashboard
 
 A Discord selfbot that automatically catches cats in the **Cat Bot** Discord game. It monitors a channel for cat spawns, sends the catch command with a human-like random delay, tracks every cat you've caught in a live **CATaLOG**, and exposes a local web dashboard for configuration and monitoring.
 
