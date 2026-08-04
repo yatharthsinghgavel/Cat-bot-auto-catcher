@@ -28,10 +28,10 @@ class Config:
     def __init__(self):
         self.enabled = True
         self.user_token = ""
-        self.target_channel_id = "1528025671576584352"
-        self.spawner_user_id = "966695034340663367"
+        self.target_channel_id = ""
+        self.spawner_user_id = ""
         self.gemini_api_key = ""
-        self.inventory_command_id = "1345374182094930045"
+        self.inventory_command_id = ""
         self.min_delay_ms = 1000.0
         self.max_delay_ms = 2500.0
         self.cats_caught_total = 0
@@ -46,10 +46,10 @@ class Config:
                     data = json.load(f)
                     self.enabled = data.get("enabled", True)
                     self.user_token = data.get("user_token", "")
-                    self.target_channel_id = str(data.get("target_channel_id", "1528025671576584352"))
-                    self.spawner_user_id = str(data.get("spawner_user_id", "966695034340663367"))
+                    self.target_channel_id = str(data.get("target_channel_id", ""))
+                    self.spawner_user_id = str(data.get("spawner_user_id", ""))
                     self.gemini_api_key = data.get("gemini_api_key", "")
-                    self.inventory_command_id = str(data.get("inventory_command_id", "1345374182094930045"))
+                    self.inventory_command_id = str(data.get("inventory_command_id", ""))
                     self.min_delay_ms = float(data.get("min_delay_ms", 1000.0))
                     self.max_delay_ms = float(data.get("max_delay_ms", 2500.0))
                     self.cats_caught_total = int(data.get("cats_caught_total", 0))
