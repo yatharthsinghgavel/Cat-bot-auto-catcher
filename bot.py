@@ -29,6 +29,7 @@ class Config:
         self.enabled = True
         self.user_token = ""
         self.target_channel_id = ""
+        self.test_channel_id = ""        # dedicated channel for function tests
         self.spawner_user_id = ""
         self.gemini_api_key = ""
         self.inventory_command_id = ""
@@ -47,6 +48,7 @@ class Config:
                     self.enabled = data.get("enabled", True)
                     self.user_token = data.get("user_token", "")
                     self.target_channel_id = str(data.get("target_channel_id", ""))
+                    self.test_channel_id = str(data.get("test_channel_id", ""))
                     self.spawner_user_id = str(data.get("spawner_user_id", ""))
                     self.gemini_api_key = data.get("gemini_api_key", "")
                     self.inventory_command_id = str(data.get("inventory_command_id", ""))
@@ -63,6 +65,7 @@ class Config:
             "enabled": self.enabled,
             "user_token": self.user_token,
             "target_channel_id": self.target_channel_id,
+            "test_channel_id": self.test_channel_id,
             "spawner_user_id": self.spawner_user_id,
             "gemini_api_key": self.gemini_api_key,
             "inventory_command_id": self.inventory_command_id,
@@ -550,6 +553,33 @@ async def handle_index(request):
                 font-size: 0.85rem;
             }}
             .log-line {{ border-bottom: 1px dashed #0f172a; padding: 0.1rem 0; }}
+
+            /* Testing section */
+            .test-grid {{
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+                gap: 0.75rem;
+                margin-top: 1rem;
+            }}
+            .test-btn {{
+                background: #1e3a5f;
+                color: #93c5fd;
+                border: 1px solid #2563eb;
+                padding: 0.65rem 1rem;
+                border-radius: 8px;
+                cursor: pointer;
+                font-weight: 600;
+                font-size: 0.85rem;
+                transition: background 0.15s, transform 0.1s;
+                display: flex;
+                align-items: center;
+                gap: 0.4rem;
+                width: 100%;
+                justify-content: center;
+            }}
+            .test-btn:hover {{ background: #1d4ed8; color: white; transform: translateY(-1px); }}
+            .test-channel-row {{ display: flex; gap: 0.75rem; align-items: flex-end; margin-bottom: 0.5rem; flex-wrap: wrap; }}
+            .test-channel-row .form-group {{ flex: 1; min-width: 220px; }}
         </style>
     </head>
     <body>
@@ -635,6 +665,43 @@ async def handle_index(request):
             </form>
         </div>
 
+        <!-- Testing Panel -->
+        <div class="card">
+            <h3>🧪 Function Testing</h3>
+            <p style="color: var(--text-muted); font-size: 0.85rem; margin: 0 0 0.75rem;">
+                All tests run in the test channel below — never touches your catching channels.
+            </p>
+            <form action="/test_action" method="POST">
+                <div class="test-channel-row">
+                    <div class="form-group">
+                        <label>Test Channel ID <span style="font-weight:400;color:#64748b;">(required)</span></label>
+                        <input type="text" name="test_channel_id" value="{config.test_channel_id}"
+                               placeholder="e.g. 1234567890123456789"
+                               style="{'border-color:#ef4444;' if not config.test_channel_id else ''}">
+                    </div>
+                </div>
+                {'<p style="color:#ef4444;font-size:0.8rem;margin:0 0 0.75rem;">⚠️ Set a test channel ID first.</p>' if not config.test_channel_id else ''}
+                <div class="test-grid">
+                    <button class="test-btn" type="submit" name="action" value="test_send_cat">
+                        ⚡ Test: Send Cat
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">sends one "cat" immediately</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_delay">
+                        ⏱️ Test: Delay Timer
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">waits {int(config.min_delay_ms)}–{int(config.max_delay_ms)} ms then sends</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_burst">
+                        🚨 Test: Priority Burst
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">6 rapid "cat"s at 80 ms intervals</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_inventory">
+                        📦 Test: Inventory Refresh
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">triggers /inventory slash command</span>
+                    </button>
+                </div>
+            </form>
+        </div>
+
         <!-- Sarcastic CATaLOG -->
         <div class="card">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
@@ -674,6 +741,7 @@ async def handle_update_config(request):
     data = await request.post()
     config.user_token = data.get('user_token', '').strip()
     config.target_channel_id = data.get('target_channel_id', '').strip()
+    config.test_channel_id = data.get('test_channel_id', config.test_channel_id).strip()
     config.spawner_user_id = data.get('spawner_user_id', '').strip()
     config.gemini_api_key = data.get('gemini_api_key', '').strip()
     config.inventory_command_id = data.get('inventory_command_id', '').strip()
@@ -715,6 +783,97 @@ async def force_send_cat():
     except Exception as e:
         log(f"⚠️ Error sending 'cat': {e}")
 
+async def get_test_channel():
+    """Fetch the configured test channel, logging an error if not set up."""
+    if not config.test_channel_id:
+        log("⚠️ [Test] No test channel configured. Set one in the Testing section.")
+        return None
+    cli = get_client()
+    if not cli or not cli.is_ready():
+        log("⚠️ [Test] Discord bot is not connected.")
+        return None
+    try:
+        ch = cli.get_channel(int(config.test_channel_id))
+        if not ch:
+            ch = await cli.fetch_channel(int(config.test_channel_id))
+        return ch
+    except Exception as e:
+        log(f"⚠️ [Test] Could not fetch test channel: {e}")
+        return None
+
+async def test_send_cat():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    await ch.send("cat")
+    log(f"🧪 [Test] Sent 'cat' to #{getattr(ch, 'name', ch.id)}")
+
+async def test_burst():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    burst_count = 6
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"🧪 [Test] Starting priority burst ({burst_count} messages) in #{label}...")
+    for i in range(1, burst_count + 1):
+        await ch.send("cat")
+        log(f"🧪 [Test] Burst attempt {i}/{burst_count}")
+        await asyncio.sleep(0.08)
+    log(f"🧪 [Test] Burst complete in #{label}")
+
+async def test_delay():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    delay_sec = random.uniform(config.min_delay_ms / 1000.0, config.max_delay_ms / 1000.0)
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"🧪 [Test] Simulating catch delay ({delay_sec * 1000:.0f} ms) then sending 'cat' to #{label}...")
+    await asyncio.sleep(delay_sec)
+    await ch.send("cat")
+    log(f"🧪 [Test] Delay test complete — sent after {delay_sec * 1000:.0f} ms")
+
+async def test_inventory():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"🧪 [Test] Triggering inventory refresh in #{label}...")
+    cli = get_client()
+    try:
+        commands = await ch.application_commands()
+        target_cmd = next((c for c in commands if str(c.id) == config.inventory_command_id), None)
+        if target_cmd:
+            await target_cmd(channel=ch)
+            log(f"🧪 [Test] Inventory command triggered in #{label}")
+        else:
+            log(f"🧪 [Test] Inventory command ID {config.inventory_command_id} not found in #{label}")
+    except Exception as e:
+        log(f"🧪 [Test] Inventory test error: {e}")
+
+async def handle_test_action(request):
+    data = await request.post()
+    # Save test channel ID if submitted
+    new_test_ch = data.get('test_channel_id', '').strip()
+    if new_test_ch:
+        config.test_channel_id = new_test_ch
+        config.save()
+
+    action = data.get('action', '')
+    if not config.test_channel_id:
+        log("⚠️ [Test] Please set a test channel ID before running tests.")
+        return web.HTTPFound('/')
+
+    if action == 'test_send_cat':
+        asyncio.create_task(test_send_cat())
+    elif action == 'test_burst':
+        asyncio.create_task(test_burst())
+    elif action == 'test_delay':
+        asyncio.create_task(test_delay())
+    elif action == 'test_inventory':
+        asyncio.create_task(test_inventory())
+
+    return web.HTTPFound('/')
+
 async def handle_action(request):
     data = await request.post()
     action = data.get('action')
@@ -750,6 +909,7 @@ async def main():
     app.router.add_get('/', handle_index)
     app.router.add_post('/update_config', handle_update_config)
     app.router.add_post('/action', handle_action)
+    app.router.add_post('/test_action', handle_test_action)
 
     runner = web.AppRunner(app)
     await runner.setup()
