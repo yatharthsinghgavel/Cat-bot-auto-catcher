@@ -1,4 +1,4 @@
-import asyncio
+﻿import asyncio
 import json
 import os
 import random
@@ -28,7 +28,8 @@ class Config:
     def __init__(self):
         self.enabled = True
         self.user_token = ""
-        self.target_channel_ids: list = []  # multi-channel list
+        self.target_channel_id = ""
+        self.test_channel_id = ""        # dedicated channel for function tests
         self.spawner_user_id = ""
         self.gemini_api_key = ""
         self.inventory_command_id = ""
@@ -39,11 +40,6 @@ class Config:
         self.logs = []
         self.load()
 
-    @property
-    def target_channel_id(self) -> str:
-        """Backward-compat: return the first channel ID as a string."""
-        return self.target_channel_ids[0] if self.target_channel_ids else ""
-
     def load(self):
         if os.path.exists(CONFIG_FILE):
             try:
@@ -51,16 +47,8 @@ class Config:
                     data = json.load(f)
                     self.enabled = data.get("enabled", True)
                     self.user_token = data.get("user_token", "")
-
-                    # Support both old single-ID and new list format
-                    if "target_channel_ids" in data:
-                        self.target_channel_ids = [str(c) for c in data["target_channel_ids"] if str(c).strip()]
-                    elif "target_channel_id" in data:
-                        old = str(data["target_channel_id"]).strip()
-                        self.target_channel_ids = [old] if old else []
-                    else:
-                        self.target_channel_ids = []
-
+                    self.target_channel_id = str(data.get("target_channel_id", ""))
+                    self.test_channel_id = str(data.get("test_channel_id", ""))
                     self.spawner_user_id = str(data.get("spawner_user_id", ""))
                     self.gemini_api_key = data.get("gemini_api_key", "")
                     self.inventory_command_id = str(data.get("inventory_command_id", ""))
@@ -76,7 +64,8 @@ class Config:
         data = {
             "enabled": self.enabled,
             "user_token": self.user_token,
-            "target_channel_ids": self.target_channel_ids,
+            "target_channel_id": self.target_channel_id,
+            "test_channel_id": self.test_channel_id,
             "spawner_user_id": self.spawner_user_id,
             "gemini_api_key": self.gemini_api_key,
             "inventory_command_id": self.inventory_command_id,
@@ -94,24 +83,6 @@ class Config:
 
 config = Config()
 
-# --- Priority Cat Tiers ---
-# ONLY these cats trigger aggressive burst mode
-PRIORITY_CATS = {
-    "professor",
-    "divine",
-    "real",
-    "ultimate",
-    "egirl",
-}
-
-PRIORITY_BURST_COUNT = 6       # total "cat" messages to send
-PRIORITY_RETRY_DELAY = 0.08    # 80 ms between each — just above Discord rate limit
-
-def get_cat_priority(spawn_message: str) -> bool:
-    """Return True if this spawn message is a priority cat."""
-    lower = spawn_message.lower()
-    return any(name in lower for name in PRIORITY_CATS)
-
 def log(msg: str):
     timestamp = time.strftime("%H:%M:%S")
     entry = f"[{timestamp}] {msg}"
@@ -123,10 +94,10 @@ def log(msg: str):
 
 def clean_emoji(emoji_str: str) -> str:
     if not emoji_str:
-        return "🐱"
+        return "≡ƒÉ▒"
     emoji_str = emoji_str.strip()
     if emoji_str.startswith("<:") or emoji_str.startswith("<a:"):
-        return "🐱"
+        return "≡ƒÉ▒"
     return emoji_str
 
 # --- Gemini API Verification Engine ---
@@ -164,12 +135,12 @@ class GeminiVerifier:
                         if json_match:
                             parsed = json.loads(json_match.group(0))
                             parsed["emoji"] = clean_emoji(parsed.get("emoji", ""))
-                            log(f"🧠 [Gemini AI Verification]: Catcher='{parsed.get('catcher_name')}', Cat='{parsed.get('cat_name')}', CaughtByMe={parsed.get('caught_by_me')}")
+                            log(f"≡ƒºá [Gemini AI Verification]: Catcher='{parsed.get('catcher_name')}', Cat='{parsed.get('cat_name')}', CaughtByMe={parsed.get('caught_by_me')}")
                             return parsed
                     else:
-                        log(f"⚠️ Gemini API status {resp.status}, falling back to regex.")
+                        log(f"ΓÜá∩╕Å Gemini API status {resp.status}, falling back to regex.")
         except Exception as e:
-            log(f"⚠️ Gemini API skipped ({e}), falling back to regex.")
+            log(f"ΓÜá∩╕Å Gemini API skipped ({e}), falling back to regex.")
 
         return GeminiVerifier._regex_fallback(message_content, my_username, my_display_name)
 
@@ -197,7 +168,7 @@ class GeminiVerifier:
                 "caught_by_me": caught_by_me,
                 "catcher_name": catcher_name,
                 "cat_name": cat_name,
-                "emoji": "🐱",
+                "emoji": "≡ƒÉ▒",
                 "count": count,
                 "time_str": time_str
             }
@@ -207,22 +178,11 @@ class GeminiVerifier:
 client_instance: Optional[discord.Client] = None
 bot_task: Optional[asyncio.Task] = None
 
-# Per-channel pending-catch tracking: {channel_id_str: asyncio.Task}
-# A task is stored here after we send "cat" and cancelled/cleared when our
-# confirmation arrives. If the task fires it means no confirmation came → retry.
-_pending_catch_tasks: Dict[str, asyncio.Task] = {}
-
-# Track the message ID of the last "cat" we sent per channel: {channel_id_str: message_id_int}
-# Used by on_raw_reaction_add to detect Cat Bot reacting to our message without
-# sending a catch confirmation.
-_sent_cat_message_ids: Dict[str, int] = {}
-
 def get_client() -> discord.Client:
     global client_instance
     if client_instance is None or client_instance.is_closed():
         if hasattr(discord, 'Intents'):
             intents = discord.Intents.default()
-            intents.reactions = True   # needed for on_raw_reaction_add
             client_instance = discord.Client(intents=intents)
         else:
             client_instance = discord.Client()
@@ -232,15 +192,15 @@ def get_client() -> discord.Client:
 def register_events(cli: discord.Client):
     @cli.event
     async def on_ready():
-        log(f"🟢 Logged in successfully as {cli.user} (ID: {cli.user.id})")
+        log(f"≡ƒƒó Logged in successfully as {cli.user} (ID: {cli.user.id})")
 
     @cli.event
     async def on_message(message):
         if not config.enabled:
             return
 
-        # Check channel ID — must be one of the configured catching channels
-        if str(message.channel.id) not in config.target_channel_ids:
+        # Check channel ID
+        if str(message.channel.id) != config.target_channel_id:
             return
 
         # Check if message is from the Spawner Bot (by ID or author name)
@@ -255,118 +215,37 @@ def register_events(cli: discord.Client):
         if not is_spawner:
             return
 
-        channel_id_str = str(message.channel.id)
-        channel_label = getattr(message.channel, 'name', channel_id_str)
-
-        async def send_cat_with_delay(delay_sec: float, reason: str = "", arm_retry: bool = True):
-            """Send 'cat' after delay_sec, then optionally arm a retry timer."""
-            await asyncio.sleep(delay_sec)
-            sent_msg = await message.channel.send("cat")
-            # Remember this message ID so on_raw_reaction_add can match it
-            _sent_cat_message_ids[channel_id_str] = sent_msg.id
-            log(f"➡️ Sent 'cat' to #{channel_label}{(' (' + reason + ')') if reason else ''}")
-
-            if not arm_retry:
-                return
-
-            # Arm retry: if our confirmation doesn't arrive within half the delay +
-            # a 5 s buffer, send one more "cat" (half the original delay).
-            half_delay = delay_sec / 2.0
-
-            async def retry_if_no_confirmation():
-                # Wait 3 seconds — enough for a real confirmation to arrive
-                await asyncio.sleep(3.0)
-                if _pending_catch_tasks.get(channel_id_str) is asyncio.current_task():
-                    log(f"⚠️ No catch confirmation received for #{channel_label} after 3s. Retrying immediately...")
-                    await message.channel.send("cat")
-                    log(f"🔁 Retry 'cat' sent to #{channel_label}")
-                    _pending_catch_tasks.pop(channel_id_str, None)
-
-            retry_task = asyncio.create_task(retry_if_no_confirmation())
-            _pending_catch_tasks[channel_id_str] = retry_task
-
         # 1. Cat Spawn Detection
         TRIGGER_PHRASE = 'has appeared! Type "cat" to catch it!'
         if TRIGGER_PHRASE in message.content:
-            is_priority = get_cat_priority(message.content)
+            delay_sec = random.uniform(config.min_delay_ms / 1000.0, config.max_delay_ms / 1000.0)
+            log(f"≡ƒÉ╛ Cat appeared in channel! Catching in {delay_sec * 1000:.0f} ms...")
+            await asyncio.sleep(delay_sec)
 
-            if is_priority:
-                # --- PRIORITY MODE: burst immediately ---
-                log(f"🚨 PRIORITY cat in #{channel_label}! Firing {PRIORITY_BURST_COUNT} rapid attempts NOW...")
-
-                # Cancel any existing pending retry
-                old_task = _pending_catch_tasks.pop(channel_id_str, None)
-                if old_task and not old_task.done():
-                    old_task.cancel()
-
-                # Send the FIRST "cat" right now, synchronously — fastest possible
-                sent_msg = await message.channel.send("cat")
-                _sent_cat_message_ids[channel_id_str] = sent_msg.id
-                log(f"⚡ Priority attempt 1/{PRIORITY_BURST_COUNT} in #{channel_label}")
-
-                # Fire remaining attempts in the background
-                async def priority_burst():
-                    for attempt in range(2, PRIORITY_BURST_COUNT + 1):
-                        await asyncio.sleep(PRIORITY_RETRY_DELAY)
-                        # Stop if confirmation already received (sentinel -1)
-                        if _sent_cat_message_ids.get(channel_id_str) == -1:
-                            log(f"✅ Priority burst stopped early — already caught in #{channel_label}")
-                            break
-                        sent = await message.channel.send("cat")
-                        _sent_cat_message_ids[channel_id_str] = sent.id
-                        log(f"⚡ Priority attempt {attempt}/{PRIORITY_BURST_COUNT} in #{channel_label}")
-
-                asyncio.create_task(priority_burst())
-            else:
-                # --- NORMAL MODE ---
-                delay_sec = random.uniform(config.min_delay_ms / 1000.0, config.max_delay_ms / 1000.0)
-                log(f"🐾 Cat appeared in #{channel_label}! Catching in {delay_sec * 1000:.0f} ms...")
-                await send_cat_with_delay(delay_sec)
+            await message.channel.send("cat")
+            log("Γ₧í∩╕Å Sent 'cat' message to channel")
             return
 
         # 2. Cat Catch Confirmation & CATaLOG Update
         if "cought" in message.content.lower() or "caught" in message.content.lower():
-            # Ignore "Late catchers" consolation messages — they are not real catch events
-            if "late" in message.content.lower() and "catchers" in message.content.lower():
-                log(f"⏭️ Ignoring late-catchers consolation message in #{channel_label}")
-                return
-
-            log(f"📥 Received catch confirmation message: \"{message.content[:80]}...\"")
-
+            log(f"≡ƒôÑ Received catch confirmation message: \"{message.content[:80]}...\"")
+            
             my_username = cli.user.name if cli and cli.user else ""
             my_display_name = getattr(cli.user, 'display_name', my_username) if cli and cli.user else ""
 
             # Verify catch using Gemini API (with regex fallback)
             result = await GeminiVerifier.verify_and_parse_catch(message.content, my_username, my_display_name)
-
+            
             if result and result.get("caught"):
                 catcher = result.get("catcher_name", "Unknown")
                 caught_by_me = result.get("caught_by_me", False)
 
                 if not caught_by_me:
-                    log(f"ℹ️ Cat caught by another user ({catcher}). Sending 'cat' in #{channel_label}...")
-
-                    # Cancel any existing pending retry for this channel (the previous
-                    # cat was caught by someone else, a new cat will spawn soon anyway)
-                    old_task = _pending_catch_tasks.pop(channel_id_str, None)
-                    if old_task and not old_task.done():
-                        old_task.cancel()
-
-                    # Send "cat" with normal delay — no retry needed, we're just
-                    # pre-positioning for the next spawn, not trying to catch this one.
-                    delay_sec = random.uniform(config.min_delay_ms / 1000.0, config.max_delay_ms / 1000.0)
-                    await send_cat_with_delay(delay_sec, reason="other user caught", arm_retry=False)
+                    log(f"Γä╣∩╕Å Cat caught by another user ({catcher}). Skipping CATaLOG update.")
                     return
 
-                # --- Caught by me: clear the pending retry and update CATaLOG ---
-                old_task = _pending_catch_tasks.pop(channel_id_str, None)
-                if old_task and not old_task.done():
-                    old_task.cancel()
-                # Sentinel -1 signals priority_catch() to stop its burst loop
-                _sent_cat_message_ids[channel_id_str] = -1
-
                 cat_name = result.get("cat_name", "Mystery Cat")
-                emoji = clean_emoji(result.get("emoji", "🐱"))
+                emoji = clean_emoji(result.get("emoji", "≡ƒÉ▒"))
                 count = result.get("count", 1)
                 time_taken = result.get("time_str", "")
 
@@ -387,12 +266,12 @@ def register_events(cli: discord.Client):
                     if time_taken:
                         config.catalog[cat_name].setdefault("catch_times", []).append(time_taken)
 
-                log(f"🎉 [CATaLOG Updated] You ({catcher}) caught {emoji} {cat_name}! Total of type: {config.catalog[cat_name]['count']} (Time: {time_taken})")
+                log(f"≡ƒÄë [CATaLOG Updated] You ({catcher}) caught {emoji} {cat_name}! Total of type: {config.catalog[cat_name]['count']} (Time: {time_taken})")
                 config.save()
 
                 # Auto-refresh inventory only every 20 catches
                 if config.cats_caught_total > 0 and config.cats_caught_total % 20 == 0:
-                    log(f"🔔 Reached {config.cats_caught_total} total catches! Refreshing inventory...")
+                    log(f"≡ƒöö Reached {config.cats_caught_total} total catches! Refreshing inventory...")
                     asyncio.create_task(trigger_inventory_refresh())
 
         # 3. Inventory Embed Response Parsing (Pure local deterministic logic, no AI API)
@@ -413,7 +292,7 @@ def register_events(cli: discord.Client):
                 is_my_inventory = any(n in full_embed_text.lower() for n in my_names) if my_names else True
                 
                 if ("cats:" in full_embed_text.lower() or "prisms:" in full_embed_text.lower() or "cattlepass" in full_embed_text.lower()) and is_my_inventory:
-                    log(f"📦 [Inventory Sync] Processing inventory embed for {my_username}...")
+                    log(f"≡ƒôª [Inventory Sync] Processing inventory embed for {my_username}...")
                     
                     lines = full_embed_text.split('\n')
                     skip_keywords = ['achievements', 'cats', 'value', 'prisms', 'cattlepass', 'fastest', 'slowest', 'unread', 'plush', 'level']
@@ -435,7 +314,7 @@ def register_events(cli: discord.Client):
                             full_cat_name = raw_cat_name if 'cat' in raw_cat_name.lower() else f"{raw_cat_name} cat"
                             
                             config.catalog[full_cat_name] = {
-                                "emoji": "🐱",
+                                "emoji": "≡ƒÉ▒",
                                 "count": count,
                                 "last_caught": time.strftime("%Y-%m-%d %H:%M:%S"),
                                 "catch_times": config.catalog.get(full_cat_name, {}).get("catch_times", [])
@@ -443,95 +322,33 @@ def register_events(cli: discord.Client):
                             updated_count += 1
 
                     config.save()
-                    log(f"✅ CATaLOG synchronized! Updated {updated_count} cat types from official inventory.")
+                    log(f"Γ£à CATaLOG synchronized! Updated {updated_count} cat types from official inventory.")
                     return
 
-    @cli.event
-    async def on_raw_reaction_add(payload):
-        """
-        Fires whenever any reaction is added to any message.
-        If Cat Bot reacts to the last 'cat' message we sent in a catching channel,
-        but we never received a catch confirmation, it means Cat Bot saw our message
-        but the cat was already gone — retry with half the normal delay.
-        """
-        if not config.enabled:
-            return
-
-        channel_id_str = str(payload.channel_id)
-
-        # Only care about our catching channels
-        if channel_id_str not in config.target_channel_ids:
-            return
-
-        # Only care about reactions from Cat Bot (spawner)
-        reactor_id_str = str(payload.user_id)
-        is_cat_bot_reaction = (
-            config.spawner_user_id and reactor_id_str == config.spawner_user_id
-        )
-        if not is_cat_bot_reaction:
-            return
-
-        # Only care if it's reacting to our last sent "cat" message
-        our_msg_id = _sent_cat_message_ids.get(channel_id_str)
-        if not our_msg_id or payload.message_id != our_msg_id:
-            return
-
-        # If a pending retry task is already armed, let it handle things
-        existing_task = _pending_catch_tasks.get(channel_id_str)
-        if existing_task and not existing_task.done():
-            return
-
-        # Cat Bot reacted to our "cat" but sent no confirmation — retry now
-        channel_label = channel_id_str
-        try:
-            cli2 = get_client()
-            ch = cli2.get_channel(payload.channel_id)
-            if not ch:
-                ch = await cli2.fetch_channel(payload.channel_id)
-            if ch:
-                channel_label = getattr(ch, 'name', channel_id_str)
-                # Send immediately — just a 50ms buffer for any in-flight confirmation
-                log(f"👀 Cat Bot reacted to our 'cat' in #{channel_label} but no confirmation — retrying immediately...")
-                await asyncio.sleep(0.05)
-                # Only send if still no confirmation arrived during the sleep
-                if _sent_cat_message_ids.get(channel_id_str) == our_msg_id:
-                    sent_msg = await ch.send("cat")
-                    _sent_cat_message_ids[channel_id_str] = sent_msg.id
-                    log(f"🔁 Retry 'cat' sent to #{channel_label} (reaction-triggered)")
-        except Exception as e:
-            log(f"⚠️ Reaction-triggered retry error for channel {channel_id_str}: {e}")
-
 async def trigger_inventory_refresh():
-    """Trigger the inventory slash command in every configured catching channel."""
     cli = get_client()
     if not cli or not cli.is_ready():
-        log("⚠️ Cannot refresh inventory: Discord bot client is not connected.")
+        log("ΓÜá∩╕Å Cannot refresh inventory: Discord bot client is not connected.")
         return
 
-    if not config.target_channel_ids:
-        log("⚠️ No catching channels configured.")
-        return
+    try:
+        channel_id = int(config.target_channel_id)
+        channel = cli.get_channel(channel_id)
+        if not channel:
+            channel = await cli.fetch_channel(channel_id)
 
-    for ch_id_str in config.target_channel_ids:
-        try:
-            channel_id = int(ch_id_str)
-            channel = cli.get_channel(channel_id)
-            if not channel:
-                channel = await cli.fetch_channel(channel_id)
-
-            if channel:
-                channel_label = getattr(channel, 'name', ch_id_str)
-                commands = await channel.application_commands()
-                target_cmd = next((c for c in commands if str(c.id) == config.inventory_command_id), None)
-                if target_cmd:
-                    await target_cmd(channel=channel)
-                    log(f"🔄 Triggered inventory command in #{channel_label}")
-                else:
-                    log(f"⚠️ Inventory command ID {config.inventory_command_id} not found in #{channel_label}.")
+        if channel:
+            commands = await channel.application_commands()
+            target_cmd = next((c for c in commands if str(c.id) == config.inventory_command_id), None)
+            if target_cmd:
+                await target_cmd(channel=channel)
+                log(f"≡ƒöä Triggered inventory command ({config.inventory_command_id}) in channel")
             else:
-                log(f"⚠️ Channel {ch_id_str} not accessible.")
-        except Exception as e:
-            log(f"⚠️ Inventory refresh error for channel {ch_id_str}: {e}")
+                log(f"ΓÜá∩╕Å Inventory command ID {config.inventory_command_id} not found in channel commands.")
+        else:
+            log("ΓÜá∩╕Å Target channel not accessible.")
+    except Exception as e:
+        log(f"ΓÜá∩╕Å Inventory refresh error: {e}")
 
 async def start_discord_bot():
     global bot_task, client_instance
@@ -540,17 +357,17 @@ async def start_discord_bot():
         token = token[4:].strip()
 
     if not token:
-        log("⏸️ No Discord user token configured. Please enter your user token in the Dashboard.")
+        log("ΓÅ╕∩╕Å No Discord user token configured. Please enter your user token in the Dashboard.")
         return
 
     cli = get_client()
     try:
-        log("🚀 Starting Discord self-bot connection...")
+        log("≡ƒÜÇ Starting Discord self-bot connection...")
         await cli.start(token)
     except discord.errors.LoginFailure:
-        log("❌ Discord Login Error: Improper token passed! Please check your user token in the Dashboard.")
+        log("Γ¥î Discord Login Error: Improper token passed! Please check your user token in the Dashboard.")
     except Exception as e:
-        log(f"❌ Discord Connection Error: {e}")
+        log(f"Γ¥î Discord Connection Error: {e}")
 
 def launch_discord_bot_in_background():
     global bot_task
@@ -568,13 +385,13 @@ def launch_brave():
         if os.path.exists(path):
             try:
                 subprocess.Popen([path, "http://localhost:8080"])
-                log(f"🦁 Opened Dashboard in Brave Browser ({path})")
+                log(f"≡ƒªü Opened Dashboard in Brave Browser ({path})")
                 return True
             except Exception as e:
                 log(f"Failed launching Brave at {path}: {e}")
     
     webbrowser.open("http://localhost:8080")
-    log("🌐 Opened Dashboard in default web browser")
+    log("≡ƒîÉ Opened Dashboard in default web browser")
     return False
 
 # --- Web Dashboard Server ---
@@ -588,26 +405,15 @@ async def handle_index(request):
     # Build Console Logs HTML
     logs_html = "".join(f"<div class='log-line'>{l}</div>" for l in reversed(config.logs))
 
-    # Build channel rows HTML for multi-channel manager
-    channel_rows_html = ""
-    channel_list = config.target_channel_ids if config.target_channel_ids else [""]
-    for ch_id in channel_list:
-        channel_rows_html += f"""
-        <div class="channel-row">
-            <input type="text" name="target_channel_ids" value="{ch_id}"
-                   placeholder="e.g. 1528025671576584352" class="channel-input">
-            <button type="button" class="btn btn-remove-channel" onclick="removeChannelRow(this)" title="Remove channel">✕</button>
-        </div>"""
-
     # Build CATaLOG Cards HTML
     catalog_cards = ""
     if not config.catalog:
-        catalog_cards = "<div class='empty-catalog'>No cats caught yet. Start auto-catcher to populate your CATaLOG! 🐾</div>"
+        catalog_cards = "<div class='empty-catalog'>No cats caught yet. Start auto-catcher to populate your CATaLOG! ≡ƒÉ╛</div>"
     else:
         for name, info in config.catalog.items():
             catalog_cards += f"""
             <div class="cat-card">
-                <div class="cat-emoji">{info.get('emoji', '🐱')}</div>
+                <div class="cat-emoji">{info.get('emoji', '≡ƒÉ▒')}</div>
                 <div class="cat-name">{name}</div>
                 <div class="cat-count">Caught: <span>{info.get('count', 0)}</span></div>
                 <div class="cat-time">Last: {info.get('last_caught', 'N/A')}</div>
@@ -620,7 +426,7 @@ async def handle_index(request):
     <head>
         <meta charset="UTF-8">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
-        <title>🐱 Cat Catcher & CATaLOG Dashboard</title>
+        <title>≡ƒÉ▒ Cat Catcher & CATaLOG Dashboard</title>
         <meta http-equiv="refresh" content="4">
         <style>
             :root {{
@@ -709,37 +515,6 @@ async def handle_index(request):
                 font-size: 0.9rem;
             }}
             input:focus {{ outline: none; border-color: var(--accent-blue); }}
-
-            /* Multi-channel manager */
-            .channel-manager {{ display: flex; flex-direction: column; gap: 0.5rem; }}
-            .channel-row {{ display: flex; gap: 0.5rem; align-items: center; }}
-            .channel-input {{ flex: 1; }}
-            .btn-remove-channel {{
-                background: #7f1d1d;
-                color: white;
-                border: none;
-                padding: 0.4rem 0.7rem;
-                border-radius: 6px;
-                cursor: pointer;
-                font-size: 0.9rem;
-                line-height: 1;
-                transition: background 0.15s;
-            }}
-            .btn-remove-channel:hover {{ background: var(--accent-red); }}
-            .btn-add-channel {{
-                background: #14532d;
-                color: white;
-                border: none;
-                padding: 0.45rem 0.9rem;
-                border-radius: 6px;
-                cursor: pointer;
-                font-size: 0.85rem;
-                font-weight: 600;
-                transition: background 0.15s;
-                align-self: flex-start;
-                margin-top: 0.25rem;
-            }}
-            .btn-add-channel:hover {{ background: var(--accent-green); color: #000; }}
             
             /* CATaLOG Grid */
             .catalog-grid {{
@@ -778,26 +553,53 @@ async def handle_index(request):
                 font-size: 0.85rem;
             }}
             .log-line {{ border-bottom: 1px dashed #0f172a; padding: 0.1rem 0; }}
+
+            /* Testing section */
+            .test-grid {{
+                display: grid;
+                grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+                gap: 0.75rem;
+                margin-top: 1rem;
+            }}
+            .test-btn {{
+                background: #1e3a5f;
+                color: #93c5fd;
+                border: 1px solid #2563eb;
+                padding: 0.65rem 1rem;
+                border-radius: 8px;
+                cursor: pointer;
+                font-weight: 600;
+                font-size: 0.85rem;
+                transition: background 0.15s, transform 0.1s;
+                display: flex;
+                align-items: center;
+                gap: 0.4rem;
+                width: 100%;
+                justify-content: center;
+            }}
+            .test-btn:hover {{ background: #1d4ed8; color: white; transform: translateY(-1px); }}
+            .test-channel-row {{ display: flex; gap: 0.75rem; align-items: flex-end; margin-bottom: 0.5rem; flex-wrap: wrap; }}
+            .test-channel-row .form-group {{ flex: 1; min-width: 220px; }}
         </style>
     </head>
     <body>
 
         <div class="header">
-            <h1>🐱 Cat Catcher & CATaLOG Dashboard</h1>
+            <h1>≡ƒÉ▒ Cat Catcher & CATaLOG Dashboard</h1>
             <div class="header-actions">
                 <form action="/action" method="POST" style="display:inline;">
                     <button class="btn btn-secondary" type="submit" name="action" value="force_send_cat">
-                        ⚡ Send "cat" Now
+                        ΓÜí Send "cat" Now
                     </button>
                 </form>
                 <form action="/action" method="POST" style="display:inline;">
                     <button class="btn btn-secondary" type="submit" name="action" value="launch_brave">
-                        🦁 Open in Brave
+                        ≡ƒªü Open in Brave
                     </button>
                 </form>
                 <form action="/action" method="POST" style="display:inline;">
                     <button class="btn btn-toggle" type="submit" name="action" value="toggle">
-                        {'⏸️ Pause Bot' if config.enabled else '▶️ Resume Bot'}
+                        {'ΓÅ╕∩╕Å Pause Bot' if config.enabled else 'Γû╢∩╕Å Resume Bot'}
                     </button>
                 </form>
             </div>
@@ -825,19 +627,16 @@ async def handle_index(request):
 
         <!-- Config & Credentials Controls -->
         <div class="card">
-            <h3>⚙️ Dynamic Bot & Channel Configuration</h3>
+            <h3>ΓÜÖ∩╕Å Dynamic Bot & Channel Configuration</h3>
             <form action="/update_config" method="POST">
                 <div class="form-grid">
                     <div class="form-group">
                         <label>Discord User Token</label>
                         <input type="password" name="user_token" value="{config.user_token}" placeholder="Paste raw user token">
                     </div>
-                    <div class="form-group" style="grid-column: 1 / -1;">
-                        <label>Catching Channel IDs <span style="font-weight:400;color:#64748b;">(add as many as you like)</span></label>
-                        <div class="channel-manager" id="channelManager">
-                            {channel_rows_html}
-                        </div>
-                        <button type="button" class="btn-add-channel" onclick="addChannelRow()">＋ Add Channel</button>
+                    <div class="form-group">
+                        <label>Target Channel ID</label>
+                        <input type="text" name="target_channel_id" value="{config.target_channel_id}" placeholder="e.g. 1528025671576584352">
                     </div>
                     <div class="form-group">
                         <label>Spawner Bot User ID</label>
@@ -861,7 +660,44 @@ async def handle_index(request):
                     </div>
                 </div>
                 <div style="margin-top: 1.25rem; display: flex; justify-content: flex-end;">
-                    <button class="btn" type="submit">💾 Save Settings & Restart Bot Connection</button>
+                    <button class="btn" type="submit">≡ƒÆ╛ Save Settings & Restart Bot Connection</button>
+                </div>
+            </form>
+        </div>
+
+        <!-- Testing Panel -->
+        <div class="card">
+            <h3>≡ƒº¬ Function Testing</h3>
+            <p style="color: var(--text-muted); font-size: 0.85rem; margin: 0 0 0.75rem;">
+                All tests run in the test channel below ΓÇö never touches your catching channels.
+            </p>
+            <form action="/test_action" method="POST">
+                <div class="test-channel-row">
+                    <div class="form-group">
+                        <label>Test Channel ID <span style="font-weight:400;color:#64748b;">(required)</span></label>
+                        <input type="text" name="test_channel_id" value="{config.test_channel_id}"
+                               placeholder="e.g. 1234567890123456789"
+                               style="{'border-color:#ef4444;' if not config.test_channel_id else ''}">
+                    </div>
+                </div>
+                {'<p style="color:#ef4444;font-size:0.8rem;margin:0 0 0.75rem;">ΓÜá∩╕Å Set a test channel ID first.</p>' if not config.test_channel_id else ''}
+                <div class="test-grid">
+                    <button class="test-btn" type="submit" name="action" value="test_send_cat">
+                        ΓÜí Test: Send Cat
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">sends one "cat" immediately</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_delay">
+                        ΓÅ▒∩╕Å Test: Delay Timer
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">waits {int(config.min_delay_ms)}ΓÇô{int(config.max_delay_ms)} ms then sends</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_burst">
+                        ≡ƒÜ¿ Test: Priority Burst
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">6 rapid "cat"s at 80 ms intervals</span>
+                    </button>
+                    <button class="test-btn" type="submit" name="action" value="test_inventory">
+                        ≡ƒôª Test: Inventory Refresh
+                        <span style="font-size:0.75rem;opacity:0.7;display:block;">triggers /inventory slash command</span>
+                    </button>
                 </div>
             </form>
         </div>
@@ -869,16 +705,16 @@ async def handle_index(request):
         <!-- Sarcastic CATaLOG -->
         <div class="card">
             <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;">
-                <h3 style="margin: 0;">📖 CATaLOG (Caught Cats Collection)</h3>
+                <h3 style="margin: 0;">≡ƒôû CATaLOG (Caught Cats Collection)</h3>
                 <div style="display: flex; gap: 0.5rem;">
                     <form action="/action" method="POST" style="display:inline;">
                         <button class="btn btn-secondary" type="submit" name="action" value="refresh_inventory">
-                            🔄 Refresh Inventory
+                            ≡ƒöä Refresh Inventory
                         </button>
                     </form>
                     <form action="/action" method="POST" style="display:inline;" onsubmit="return confirm('Are you sure you want to clear your local CATaLOG collection data?');">
                         <button class="btn" type="submit" name="action" value="clear_catalog" style="background: #ef4444;">
-                            🗑️ Clear CATaLOG
+                            ≡ƒùæ∩╕Å Clear CATaLOG
                         </button>
                     </form>
                 </div>
@@ -890,32 +726,12 @@ async def handle_index(request):
 
         <!-- Live Activity Console Log -->
         <div class="card">
-            <h3>📜 Live Console Log</h3>
+            <h3>≡ƒô£ Live Console Log</h3>
             <div class="logs-container">
                 {logs_html}
             </div>
         </div>
 
-        <script>
-            function addChannelRow() {{
-                const mgr = document.getElementById('channelManager');
-                const row = document.createElement('div');
-                row.className = 'channel-row';
-                row.innerHTML = '<input type="text" name="target_channel_ids" placeholder="e.g. 1528025671576584352" class="channel-input">'
-                              + '<button type="button" class="btn-remove-channel" onclick="removeChannelRow(this)" title="Remove channel">✕</button>';
-                mgr.appendChild(row);
-                row.querySelector('input').focus();
-            }}
-            function removeChannelRow(btn) {{
-                const mgr = document.getElementById('channelManager');
-                if (mgr.children.length > 1) {{
-                    btn.parentElement.remove();
-                }} else {{
-                    // Keep at least one row but clear its value
-                    btn.previousElementSibling.value = '';
-                }}
-            }}
-        </script>
     </body>
     </html>
     """
@@ -924,8 +740,8 @@ async def handle_index(request):
 async def handle_update_config(request):
     data = await request.post()
     config.user_token = data.get('user_token', '').strip()
-    # Read all submitted channel IDs, drop blanks
-    config.target_channel_ids = [c.strip() for c in data.getall('target_channel_ids', []) if c.strip()]
+    config.target_channel_id = data.get('target_channel_id', '').strip()
+    config.test_channel_id = data.get('test_channel_id', config.test_channel_id).strip()
     config.spawner_user_id = data.get('spawner_user_id', '').strip()
     config.gemini_api_key = data.get('gemini_api_key', '').strip()
     config.inventory_command_id = data.get('inventory_command_id', '').strip()
@@ -937,12 +753,12 @@ async def handle_update_config(request):
         pass
 
     config.save()
-    log("💾 Configuration updated from Dashboard.")
+    log("≡ƒÆ╛ Configuration updated from Dashboard.")
 
     # Restart Discord bot client if token is provided
     global client_instance, bot_task
     if client_instance and client_instance.is_ready():
-        log("🔄 Closing existing Discord connection to apply new settings...")
+        log("≡ƒöä Closing existing Discord connection to apply new settings...")
         await client_instance.close()
 
     launch_discord_bot_in_background()
@@ -950,30 +766,113 @@ async def handle_update_config(request):
     return web.HTTPFound('/')
 
 async def force_send_cat():
-    """Send 'cat' to every configured catching channel."""
     cli = get_client()
     if not cli or not cli.is_ready():
-        log("⚠️ Cannot send 'cat': Discord bot client is not connected.")
+        log("ΓÜá∩╕Å Cannot send 'cat': Discord bot client is not connected.")
         return
+    try:
+        channel_id = int(config.target_channel_id)
+        channel = cli.get_channel(channel_id)
+        if not channel:
+            channel = await cli.fetch_channel(channel_id)
+        if channel:
+            await channel.send("cat")
+            log("ΓÜí Force sent 'cat' to channel!")
+        else:
+            log("ΓÜá∩╕Å Target channel not accessible.")
+    except Exception as e:
+        log(f"ΓÜá∩╕Å Error sending 'cat': {e}")
 
-    if not config.target_channel_ids:
-        log("⚠️ No catching channels configured.")
+async def get_test_channel():
+    """Fetch the configured test channel, logging an error if not set up."""
+    if not config.test_channel_id:
+        log("ΓÜá∩╕Å [Test] No test channel configured. Set one in the Testing section.")
+        return None
+    cli = get_client()
+    if not cli or not cli.is_ready():
+        log("ΓÜá∩╕Å [Test] Discord bot is not connected.")
+        return None
+    try:
+        ch = cli.get_channel(int(config.test_channel_id))
+        if not ch:
+            ch = await cli.fetch_channel(int(config.test_channel_id))
+        return ch
+    except Exception as e:
+        log(f"ΓÜá∩╕Å [Test] Could not fetch test channel: {e}")
+        return None
+
+async def test_send_cat():
+    ch = await get_test_channel()
+    if not ch:
         return
+    await ch.send("cat")
+    log(f"≡ƒº¬ [Test] Sent 'cat' to #{getattr(ch, 'name', ch.id)}")
 
-    for ch_id_str in config.target_channel_ids:
-        try:
-            channel_id = int(ch_id_str)
-            channel = cli.get_channel(channel_id)
-            if not channel:
-                channel = await cli.fetch_channel(channel_id)
-            if channel:
-                channel_label = getattr(channel, 'name', ch_id_str)
-                await channel.send("cat")
-                log(f"⚡ Force sent 'cat' to #{channel_label}!")
-            else:
-                log(f"⚠️ Channel {ch_id_str} not accessible.")
-        except Exception as e:
-            log(f"⚠️ Error sending 'cat' to channel {ch_id_str}: {e}")
+async def test_burst():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    burst_count = 6
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"≡ƒº¬ [Test] Starting priority burst ({burst_count} messages) in #{label}...")
+    for i in range(1, burst_count + 1):
+        await ch.send("cat")
+        log(f"≡ƒº¬ [Test] Burst attempt {i}/{burst_count}")
+        await asyncio.sleep(0.08)
+    log(f"≡ƒº¬ [Test] Burst complete in #{label}")
+
+async def test_delay():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    delay_sec = random.uniform(config.min_delay_ms / 1000.0, config.max_delay_ms / 1000.0)
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"≡ƒº¬ [Test] Simulating catch delay ({delay_sec * 1000:.0f} ms) then sending 'cat' to #{label}...")
+    await asyncio.sleep(delay_sec)
+    await ch.send("cat")
+    log(f"≡ƒº¬ [Test] Delay test complete ΓÇö sent after {delay_sec * 1000:.0f} ms")
+
+async def test_inventory():
+    ch = await get_test_channel()
+    if not ch:
+        return
+    label = getattr(ch, 'name', str(ch.id))
+    log(f"≡ƒº¬ [Test] Triggering inventory refresh in #{label}...")
+    cli = get_client()
+    try:
+        commands = await ch.application_commands()
+        target_cmd = next((c for c in commands if str(c.id) == config.inventory_command_id), None)
+        if target_cmd:
+            await target_cmd(channel=ch)
+            log(f"≡ƒº¬ [Test] Inventory command triggered in #{label}")
+        else:
+            log(f"≡ƒº¬ [Test] Inventory command ID {config.inventory_command_id} not found in #{label}")
+    except Exception as e:
+        log(f"≡ƒº¬ [Test] Inventory test error: {e}")
+
+async def handle_test_action(request):
+    data = await request.post()
+    # Save test channel ID if submitted
+    new_test_ch = data.get('test_channel_id', '').strip()
+    if new_test_ch:
+        config.test_channel_id = new_test_ch
+        config.save()
+
+    action = data.get('action', '')
+    if not config.test_channel_id:
+        log("ΓÜá∩╕Å [Test] Please set a test channel ID before running tests.")
+        return web.HTTPFound('/')
+
+    if action == 'test_send_cat':
+        asyncio.create_task(test_send_cat())
+    elif action == 'test_burst':
+        asyncio.create_task(test_burst())
+    elif action == 'test_delay':
+        asyncio.create_task(test_delay())
+    elif action == 'test_inventory':
+        asyncio.create_task(test_inventory())
+
+    return web.HTTPFound('/')
 
 async def handle_action(request):
     data = await request.post()
@@ -983,16 +882,16 @@ async def handle_action(request):
         config.enabled = not config.enabled
         log(f"Bot {'RESUMED' if config.enabled else 'PAUSED'} via Dashboard")
     elif action == 'refresh_inventory':
-        log("🔄 Manual inventory refresh requested...")
+        log("≡ƒöä Manual inventory refresh requested...")
         asyncio.create_task(trigger_inventory_refresh())
     elif action == 'clear_catalog':
         config.catalog = {}
         config.cats_caught_total = 0
         config.save()
-        log("🗑️ CATaLOG data cleared. Fetching clean inventory from Discord...")
+        log("≡ƒùæ∩╕Å CATaLOG data cleared. Fetching clean inventory from Discord...")
         asyncio.create_task(trigger_inventory_refresh())
     elif action == 'force_send_cat':
-        log("⚡ Force 'cat' send requested...")
+        log("ΓÜí Force 'cat' send requested...")
         asyncio.create_task(force_send_cat())
     elif action == 'launch_brave':
         launch_brave()
@@ -1002,7 +901,7 @@ async def handle_action(request):
 # --- Main Application Startup ---
 async def main():
     log("==========================================")
-    log("🐱 Cat Catcher & CATaLOG Bot Starting...")
+    log("≡ƒÉ▒ Cat Catcher & CATaLOG Bot Starting...")
     log("==========================================")
 
     # 1. Setup local web dashboard server
@@ -1010,19 +909,20 @@ async def main():
     app.router.add_get('/', handle_index)
     app.router.add_post('/update_config', handle_update_config)
     app.router.add_post('/action', handle_action)
+    app.router.add_post('/test_action', handle_test_action)
 
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, '127.0.0.1', 8080)
     await site.start()
 
-    log("🌐 Web Dashboard running at: http://localhost:8080")
+    log("≡ƒîÉ Web Dashboard running at: http://localhost:8080")
 
     # 2. Launch Discord bot if token exists
     if config.user_token:
         launch_discord_bot_in_background()
     else:
-        log("💡 Please enter your Discord User Token in the dashboard at http://localhost:8080")
+        log("≡ƒÆí Please enter your Discord User Token in the dashboard at http://localhost:8080")
 
     # 3. Auto-open in browser/Brave if configured
     launch_brave()
